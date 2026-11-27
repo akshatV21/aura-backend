@@ -1,0 +1,352 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  admin
+  uploader
+  user
+}
+
+enum AlbumType {
+  album
+  single
+  ep
+  compilation
+}
+
+enum AlbumStatus {
+  draft
+  published
+}
+
+enum TrackStatus {
+  pending
+  processing
+  ready
+  failed
+}
+
+enum ArtistRole {
+  primary
+  featured
+}
+
+enum Visibility {
+  public
+  private
+}
+
+enum ContextType {
+  album
+  playlist
+  artist
+  liked
+  search
+  radio
+}
+
+model User {
+  id          String  @id @default(cuid())
+  username    String  @unique
+  password    String
+  displayName String
+  avatar      String?
+  role        Role    @default(user)
+
+  followerCount  Int @default(0)
+  followingCount Int @default(0)
+
+  sessions            Session[]
+  followers           UserFollow[]           @relation("UserFollowers")
+  following           UserFollow[]           @relation("UserFollowing")
+  uploadedArtists     Artist[]               @relation("ArtistUploader")
+  uploadedAlbums      Album[]                @relation("AlbumUploader")
+  uploadedTracks      Track[]                @relation("TrackUploader")
+  playlists           Playlist[]
+  addedPlaylistTracks PlaylistTrack[]        @relation("PlaylistTrackAdder")
+  collaborations      PlaylistCollaborator[]
+  followedPlaylists   PlaylistFollow[]
+  likedTracks         LikedTrack[]
+  savedAlbums         SavedAlbum[]
+  followedArtists     ArtistFollow[]
+  plays               Play[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Session {
+  id         String    @id @default(cuid())
+  userId     String
+  family     String
+  tokenHash  String    @unique
+  userAgent  String?
+  ip         String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([family])
+}
+
+model UserFollow {
+  followerId  String
+  followingId String
+  createdAt   DateTime @default(now())
+
+  follower  User @relation("UserFollowing", fields: [followerId], references: [id], onDelete: Cascade)
+  following User @relation("UserFollowers", fields: [followingId], references: [id], onDelete: Cascade)
+
+  @@id([followerId, followingId])
+  @@index([followingId])
+}
+
+model Artist {
+  id               String  @id @default(cuid())
+  name             String
+  slug             String  @unique
+  bio              String? @db.Text
+  avatar           String?
+  banner           String?
+  blurhash         String?
+  color            String?
+  uploadedById     String?
+  followerCount    Int     @default(0)
+  monthlyListeners Int     @default(0)
+  searchVector     Unsupported("tsvector")?
+
+  uploadedBy User?          @relation("ArtistUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  albums     Album[]
+  tracks     TrackArtist[]
+  followers  ArtistFollow[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Genre {
+  id     String       @id @default(cuid())
+  name   String       @unique
+  slug   String       @unique
+  albums AlbumGenre[]
+}
+
+model Album {
+  id           String      @id @default(cuid())
+  artistId     String
+  title        String
+  slug         String
+  type         AlbumType   @default(album)
+  status       AlbumStatus @default(draft)
+  releaseDate  DateTime?
+  label        String?
+  cover        String?
+  blurhash     String?
+  color        String?
+  uploadedById String?
+  trackCount   Int         @default(0)
+  durationMs   Int         @default(0)
+  publishedAt  DateTime?
+  searchVector Unsupported("tsvector")?
+
+  artist     Artist       @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  uploadedBy User?        @relation("AlbumUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  genres     AlbumGenre[]
+  tracks     Track[]
+  savedBy    SavedAlbum[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([artistId, slug])
+  @@index([status, publishedAt(sort: Desc)])
+}
+
+model AlbumGenre {
+  albumId String
+  genreId String
+
+  album Album @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  genre Genre @relation(fields: [genreId], references: [id], onDelete: Cascade)
+
+  @@id([albumId, genreId])
+  @@index([genreId])
+}
+
+model Track {
+  id            String      @id @default(cuid())
+  albumId       String
+  title         String
+  discNumber    Int         @default(1)
+  trackNumber   Int
+  durationMs    Int?
+  explicit      Boolean     @default(false)
+  status        TrackStatus @default(pending)
+  failureReason String?
+  sourcePath    String?
+  hlsPath       String?
+  peaksPath     String?
+  loudness      Float?
+  playCount     BigInt      @default(0)
+  uploadedById  String?
+  searchVector  Unsupported("tsvector")?
+
+  album          Album           @relation(fields: [albumId], references: [id], onDelete: Cascade)
+  uploadedBy     User?           @relation("TrackUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  artists        TrackArtist[]
+  playlistTracks PlaylistTrack[]
+  likedBy        LikedTrack[]
+  plays          Play[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([albumId, discNumber, trackNumber])
+  @@index([status])
+}
+
+model TrackArtist {
+  trackId  String
+  artistId String
+  role     ArtistRole @default(primary)
+  order    Int        @default(0)
+
+  track  Track  @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  artist Artist @relation(fields: [artistId], references: [id], onDelete: Cascade)
+
+  @@id([trackId, artistId])
+  @@index([artistId])
+}
+
+model Playlist {
+  id            String     @id @default(cuid())
+  ownerId       String
+  name          String
+  description   String?    @db.Text
+  cover         String?
+  blurhash      String?
+  color         String?
+  visibility    Visibility @default(public)
+  collaborative Boolean    @default(false)
+  trackCount    Int        @default(0)
+  durationMs    Int        @default(0)
+  followerCount Int        @default(0)
+  searchVector  Unsupported("tsvector")?
+
+  owner         User                   @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  tracks        PlaylistTrack[]
+  collaborators PlaylistCollaborator[]
+  followers     PlaylistFollow[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([ownerId, updatedAt(sort: Desc)])
+}
+
+model PlaylistTrack {
+  id         String   @id @default(cuid())
+  playlistId String
+  trackId    String
+  addedById  String?
+  position   String
+  addedAt    DateTime @default(now())
+
+  playlist Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  track    Track    @relation(fields: [trackId], references: [id], onDelete: Cascade)
+  addedBy  User?    @relation("PlaylistTrackAdder", fields: [addedById], references: [id], onDelete: SetNull)
+
+  @@unique([playlistId, position])
+  @@index([trackId])
+}
+
+model PlaylistCollaborator {
+  playlistId String
+  userId     String
+  createdAt  DateTime @default(now())
+
+  playlist Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([playlistId, userId])
+  @@index([userId])
+}
+
+model PlaylistFollow {
+  userId     String
+  playlistId String
+  createdAt  DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  playlist Playlist @relation(fields: [playlistId], references: [id], onDelete: Cascade)
+
+  @@id([userId, playlistId])
+  @@index([playlistId])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+model LikedTrack {
+  userId    String
+  trackId   String
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track Track @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@id([userId, trackId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([trackId])
+}
+
+model SavedAlbum {
+  userId    String
+  albumId   String
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  album Album @relation(fields: [albumId], references: [id], onDelete: Cascade)
+
+  @@id([userId, albumId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([albumId])
+}
+
+model ArtistFollow {
+  userId    String
+  artistId  String
+  createdAt DateTime @default(now())
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  artist Artist @relation(fields: [artistId], references: [id], onDelete: Cascade)
+
+  @@id([userId, artistId])
+  @@index([artistId])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+model Play {
+  id          BigInt       @id @default(autoincrement())
+  userId      String
+  trackId     String
+  msPlayed    Int
+  counted     Boolean      @default(false)
+  contextType ContextType?
+  contextId   String?
+  playedAt    DateTime     @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  track Track @relation(fields: [trackId], references: [id], onDelete: Cascade)
+
+  @@index([userId, playedAt(sort: Desc)])
+  @@index([trackId, playedAt])
+}

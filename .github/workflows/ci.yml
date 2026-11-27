@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:all
+
+  docker:
+    needs: check
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: auth
+            ffmpeg: 'false'
+          - app: catalog
+            ffmpeg: 'false'
+          - app: library
+            ffmpeg: 'false'
+          - app: media
+            ffmpeg: 'true'
+          - app: player
+            ffmpeg: 'false'
+          - app: activity
+            ffmpeg: 'false'
+          - app: rt-gateway
+            ffmpeg: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          build-args: |
+            APP=${{ matrix.app }}
+            INSTALL_FFMPEG=${{ matrix.ffmpeg }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

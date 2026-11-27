@@ -1,0 +1,82 @@
+server_tokens off;
+
+map $http_origin $cors_origin {
+    default "";
+    ~^(${CORS_ORIGIN_REGEX})$ $http_origin;
+}
+
+limit_req_zone $binary_remote_addr zone=api_default:10m rate=30r/s;
+limit_req_zone $binary_remote_addr zone=api_auth:10m rate=5r/s;
+
+server {
+    listen 80;
+    server_name localhost;
+
+    client_max_body_size 25M;
+
+    location /api/auth/ {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_auth burst=10 nodelay;
+        proxy_pass http://auth:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location /api/user {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=30 nodelay;
+        proxy_pass http://auth:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location /api/admin/ {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=20 nodelay;
+        proxy_pass http://auth:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location ~ ^/api/(artists|albums|tracks|genres|browse|search|catalog) {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=40 nodelay;
+        proxy_pass http://catalog:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location ~ ^/api/(library|playlists) {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=40 nodelay;
+        proxy_pass http://library:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location /api/media/ {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=20 nodelay;
+        proxy_pass http://media:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location /api/player/ {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=60 nodelay;
+        proxy_pass http://player:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location ~ ^/api/(me|charts|recommendations|activity) {
+        include /etc/nginx/snippets/cors.conf;
+        limit_req zone=api_default burst=30 nodelay;
+        proxy_pass http://activity:3000;
+        include /etc/nginx/snippets/proxy.conf;
+    }
+
+    location /ws/gateway {
+        include /etc/nginx/snippets/cors.conf;
+        proxy_pass http://rt-gateway:3000;
+        include /etc/nginx/snippets/proxy.conf;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "Upgrade";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}

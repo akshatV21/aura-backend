@@ -1,0 +1,1840 @@
+openapi: 3.0.3
+info:
+  title: Aura Music Streaming Backend API
+  version: 1.0.0
+  description: |
+    Unified REST API specification for all Aura microservices routed through the Nginx API gateway under `/api/*`.
+
+    ## Conventions
+    - **Query-Parameter Identifiers**: All resource identifiers (`userId`, `sessionId`, `artistId`, `albumId`, `trackId`, `genreId`, `playlistId`, `entryId`, `slug`, `username`, `quality`) are passed as validated query parameters instead of route path parameters.
+    - **Envelope**: Every JSON response uses `{ success, message, data? }`.
+    - **Errors**: All failures return `{ success: false, error, message }` where `error` is a domain error code (e.g. `InvalidCredentialsError`, `ForbiddenError`, `TrackNotFoundError`).
+    - **Roles**: `admin` (full access + role assignment), `uploader` (assigned by `admin`, manages catalog entities and uploads they own), `user` (standard listener).
+    - **Streaming**: Adaptive-bitrate fMP4 HLS (`HLS_BITRATES`) with Redis-cached signed Supabase Storage URLs.
+    - **Real-Time WebSocket (`/ws/gateway`)**: Socket.IO namespace scaled with `@socket.io/redis-adapter`.
+      - Handshake auth: `auth: { token, deviceId?, deviceName?, deviceType? }` or `Authorization: Bearer <token>`
+      - Client events: `heartbeat` (emits `heartbeat:ack`), `ping` (emits `pong`)
+      - Server events: `player:state`, `devices:update`, `track:ready`, `track:failed`, `friend:activity`
+
+servers:
+  - url: http://localhost:8080
+    description: Local Docker Compose Nginx Gateway
+  - url: http://localhost:3000
+    description: Single Service Direct Port (Dev)
+
+tags:
+  - name: Auth
+    description: Registration, login, rotating refresh tokens, and sessions (`apps/auth`)
+  - name: Users
+    description: User profile, password management, search, and social follows (`apps/auth`)
+  - name: Admin
+    description: User listing, RBAC role assignment, and session revocation (`apps/auth`)
+  - name: Genres
+    description: Music genres (`apps/catalog`)
+  - name: Artists
+    description: Artist profiles, albums, and top tracks (`apps/catalog`)
+  - name: Albums
+    description: Album drafts, publishing, and track creation (`apps/catalog`)
+  - name: Tracks
+    description: Track metadata and deletion (`apps/catalog`)
+  - name: Browse & Search
+    description: New releases, genre feeds, and weighted FTS + trigram search (`apps/catalog`)
+  - name: Media
+    description: Signed uploads and async audio/image transcoding (`apps/media`)
+  - name: Streaming
+    description: HLS master and signed variant playlists (`apps/player`)
+  - name: Player State
+    description: Multi-device playback state, queue, and Connect controls (`apps/player`)
+  - name: Play Events
+    description: Listening telemetry ingestion (`apps/player`)
+  - name: Library
+    description: Sidebar, liked tracks, saved albums, and followed artists (`apps/library`)
+  - name: Playlists
+    description: Playlists, fractional ordering, collaborators, and follows (`apps/library`)
+  - name: History & Charts
+    description: Recently played, personal top items, and trending charts (`apps/activity`)
+  - name: Recommendations
+    description: Daily Mix and co-occurrence Track Radio (`apps/activity`)
+  - name: Health
+    description: Service health checks (`@app/utils`)
+
+security:
+  - BearerAuth: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Short-lived JWT access token (`{ id, role }`, default TTL 15m).
+
+  schemas:
+    Role:
+      type: string
+      enum: [admin, uploader, user]
+    AlbumType:
+      type: string
+      enum: [album, single, ep, compilation]
+    AlbumStatus:
+      type: string
+      enum: [draft, published]
+    TrackStatus:
+      type: string
+      enum: [pending, processing, ready, failed]
+    ArtistRole:
+      type: string
+      enum: [primary, featured]
+    Visibility:
+      type: string
+      enum: [public, private]
+    ContextType:
+      type: string
+      enum: [album, playlist, artist, liked, search, radio]
+    RepeatMode:
+      type: string
+      enum: [off, context, track]
+    PlayEventReason:
+      type: string
+      enum: [end, skip, pause, seek, error]
+
+    SuccessResponse:
+      type: object
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+        data:
+          type: object
+          nullable: true
+
+    ErrorResponse:
+      type: object
+      required: [success, error, message]
+      properties:
+        success:
+          type: boolean
+          example: false
+        error:
+          type: string
+          example: UnauthorizedError
+        message:
+          type: string
+          example: Invalid or missing token.
+
+    TrackArtistInput:
+      type: object
+      required: [artistId, role]
+      properties:
+        artistId:
+          type: string
+        role:
+          $ref: '#/components/schemas/ArtistRole'
+        order:
+          type: integer
+          minimum: 0
+
+  parameters:
+    CursorParam:
+      name: cursor
+      in: query
+      schema:
+        type: string
+    LimitParam:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+
+  responses:
+    OkSuccess:
+      description: Success
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SuccessResponse'
+    AcceptedSuccess:
+      description: Accepted for background processing
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SuccessResponse'
+    ErrorDefault:
+      description: Domain or validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      summary: Service health check
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  # ==================== AUTH SERVICE ====================
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new listener account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username:
+                  type: string
+                  minLength: 3
+                  maxLength: 30
+                  pattern: '^[a-z0-9_.-]+$'
+                password:
+                  type: string
+                  minLength: 8
+                displayName:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+        '409':
+          $ref: '#/components/responses/ErrorDefault'
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with username and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+        '401':
+          $ref: '#/components/responses/ErrorDefault'
+
+  /api/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token and issue a fresh token pair
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+        '401':
+          $ref: '#/components/responses/ErrorDefault'
+
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke current refresh token or all user sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken:
+                  type: string
+                all:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/auth/sessions:
+    get:
+      tags: [Auth]
+      summary: List active sessions for the current user
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Auth]
+      summary: Revoke a single session by query parameter sessionId
+      parameters:
+        - name: sessionId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/auth/sessions/all:
+    delete:
+      tags: [Auth]
+      summary: Revoke all active sessions for the current user
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/me:
+    get:
+      tags: [Users]
+      summary: Get authenticated user profile
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/profile:
+    patch:
+      tags: [Users]
+      summary: Update display name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [displayName]
+              properties:
+                displayName:
+                  type: string
+                  minLength: 1
+                  maxLength: 50
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/password:
+    patch:
+      tags: [Users]
+      summary: Change password and revoke existing sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword:
+                  type: string
+                newPassword:
+                  type: string
+                  minLength: 8
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/search:
+    get:
+      tags: [Users]
+      summary: Search users by username or display name
+      parameters:
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 50
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user:
+    get:
+      tags: [Users]
+      summary: Get public user profile by username
+      parameters:
+        - name: username
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/follow:
+    put:
+      tags: [Users]
+      summary: Follow a user
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Users]
+      summary: Unfollow a user
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/followers:
+    get:
+      tags: [Users]
+      summary: List followers of a user
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/user/following:
+    get:
+      tags: [Users]
+      summary: List users followed by a user
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/admin/users:
+    get:
+      tags: [Admin]
+      summary: List all users (admin only)
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - name: role
+          in: query
+          schema:
+            $ref: '#/components/schemas/Role'
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 50
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/admin/users/role:
+    patch:
+      tags: [Admin]
+      summary: Assign user role (admin only)
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  $ref: '#/components/schemas/Role'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/admin/users/sessions:
+    delete:
+      tags: [Admin]
+      summary: Revoke all sessions for a user (admin only)
+      parameters:
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  # ==================== CATALOG & SEARCH SERVICE ====================
+  /api/genres:
+    get:
+      tags: [Genres]
+      summary: List all genres
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    post:
+      tags: [Genres]
+      summary: Create genre (admin only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  minLength: 2
+                  maxLength: 40
+                slug:
+                  type: string
+                  pattern: '^[a-z0-9-]+$'
+                  maxLength: 50
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Genres]
+      summary: Delete genre (admin only)
+      parameters:
+        - name: genreId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/artists:
+    get:
+      tags: [Artists]
+      summary: List artists
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - name: q
+          in: query
+          schema:
+            type: string
+            maxLength: 50
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    post:
+      tags: [Artists]
+      summary: Create artist (admin or uploader)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  maxLength: 100
+                slug:
+                  type: string
+                  pattern: '^[a-z0-9-]+$'
+                  maxLength: 100
+                bio:
+                  type: string
+                  maxLength: 2000
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    patch:
+      tags: [Artists]
+      summary: Update artist (admin or owning uploader)
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                slug:
+                  type: string
+                bio:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Artists]
+      summary: Delete artist (admin or owning uploader)
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/artists/detail:
+    get:
+      tags: [Artists]
+      summary: Get artist by slug
+      parameters:
+        - name: slug
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/artists/top-tracks:
+    get:
+      tags: [Artists]
+      summary: Get top tracks for an artist ordered by playCount
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/artists/albums:
+    get:
+      tags: [Artists]
+      summary: List albums for an artist
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - name: type
+          in: query
+          schema:
+            $ref: '#/components/schemas/AlbumType'
+        - name: includeDrafts
+          in: query
+          schema:
+            type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/albums/drafts:
+    get:
+      tags: [Albums]
+      summary: List draft albums (admin sees all, uploader sees own)
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/albums:
+    post:
+      tags: [Albums]
+      summary: Create draft album (admin or uploader)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [artistId, title]
+              properties:
+                artistId:
+                  type: string
+                title:
+                  type: string
+                  maxLength: 200
+                slug:
+                  type: string
+                type:
+                  $ref: '#/components/schemas/AlbumType'
+                releaseDate:
+                  type: string
+                  format: date-time
+                label:
+                  type: string
+                genreIds:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    get:
+      tags: [Albums]
+      summary: Get album with ordered tracks
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    patch:
+      tags: [Albums]
+      summary: Update album (admin or owning uploader)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                slug:
+                  type: string
+                type:
+                  $ref: '#/components/schemas/AlbumType'
+                releaseDate:
+                  type: string
+                  format: date-time
+                label:
+                  type: string
+                genreIds:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Albums]
+      summary: Delete album (admin or owning uploader)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/albums/publish:
+    post:
+      tags: [Albums]
+      summary: Publish album after all tracks are ready (admin or owning uploader)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/albums/unpublish:
+    post:
+      tags: [Albums]
+      summary: Revert album back to draft (admin or owning uploader)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/albums/tracks:
+    post:
+      tags: [Albums]
+      summary: Create pending track on album (admin or owning uploader)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, trackNumber]
+              properties:
+                title:
+                  type: string
+                  maxLength: 200
+                discNumber:
+                  type: integer
+                  minimum: 1
+                  default: 1
+                trackNumber:
+                  type: integer
+                  minimum: 1
+                explicit:
+                  type: boolean
+                  default: false
+                artists:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TrackArtistInput'
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/tracks:
+    get:
+      tags: [Tracks]
+      summary: Get track details
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    patch:
+      tags: [Tracks]
+      summary: Update track metadata (admin or owning uploader)
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                discNumber:
+                  type: integer
+                trackNumber:
+                  type: integer
+                explicit:
+                  type: boolean
+                artists:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/TrackArtistInput'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Tracks]
+      summary: Delete track, recompute album totals, and clean up storage (admin or owning uploader)
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/browse/new-releases:
+    get:
+      tags: [Browse & Search]
+      summary: Browse latest published albums
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - name: type
+          in: query
+          schema:
+            $ref: '#/components/schemas/AlbumType'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/browse/genres:
+    get:
+      tags: [Browse & Search]
+      summary: Browse published albums for a genre
+      parameters:
+        - name: slug
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/search:
+    get:
+      tags: [Browse & Search]
+      summary: Weighted PostgreSQL FTS + pg_trgm search across tracks, albums, artists, and playlists
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - name: type
+          in: query
+          schema:
+            type: string
+            enum: [all, tracks, albums, artists, playlists]
+            default: all
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 10
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 500
+            default: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  # ==================== MEDIA SERVICE ====================
+  /api/media/upload-url:
+    post:
+      tags: [Media]
+      summary: Issue signed Supabase upload URL for audio or catalog image (admin or uploader)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, targetId, ext]
+              properties:
+                kind:
+                  type: string
+                  enum: [audio, album_cover, artist_avatar, artist_banner]
+                targetId:
+                  type: string
+                ext:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/media/tracks/uploaded:
+    post:
+      tags: [Media]
+      summary: Enqueue FFmpeg probe, loudness, HLS transcode, and peaks extraction (admin or uploader)
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedSuccess'
+
+  /api/media/images/uploaded:
+    post:
+      tags: [Media]
+      summary: Enqueue Sharp WebP + Blurhash + dominant color processing for catalog images (admin or uploader)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, targetId, path]
+              properties:
+                kind:
+                  type: string
+                  enum: [album_cover, artist_avatar, artist_banner]
+                targetId:
+                  type: string
+                path:
+                  type: string
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedSuccess'
+
+  /api/media/avatar/upload-url:
+    post:
+      tags: [Media]
+      summary: Issue signed upload URL for authenticated user avatar
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ext]
+              properties:
+                ext:
+                  type: string
+                  enum: [jpg, jpeg, png, webp, avif]
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/media/avatar/uploaded:
+    post:
+      tags: [Media]
+      summary: Enqueue user avatar image processing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedSuccess'
+
+  /api/media/playlists/cover/upload-url:
+    post:
+      tags: [Media]
+      summary: Issue signed upload URL for playlist cover
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ext]
+              properties:
+                ext:
+                  type: string
+                  enum: [jpg, jpeg, png, webp, avif]
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/media/playlists/cover/uploaded:
+    post:
+      tags: [Media]
+      summary: Enqueue playlist cover image processing
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedSuccess'
+
+  # ==================== PLAYER & STREAMING SERVICE ====================
+  /api/player/stream:
+    get:
+      tags: [Streaming]
+      summary: Get track stream metadata, master playlist URL, loudness, and signed waveform peaks URL
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/stream/master.m3u8:
+    get:
+      tags: [Streaming]
+      summary: Fetch HLS master playlist (application/vnd.apple.mpegurl) rewritten for query-based variant URLs
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: HLS master playlist
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+
+  /api/player/stream/index.m3u8:
+    get:
+      tags: [Streaming]
+      summary: Fetch HLS variant playlist rewritten with Redis-cached signed segment URLs
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: quality
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [64k, 96k, 128k, 192k, 256k, 320k]
+      responses:
+        '200':
+          description: HLS media playlist with signed segment URLs
+          content:
+            application/vnd.apple.mpegurl:
+              schema:
+                type: string
+
+  /api/player/state:
+    get:
+      tags: [Player State]
+      summary: Get current playback state, queue, and active device
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/play:
+    put:
+      tags: [Player State]
+      summary: Start or resume playback and optionally replace context queue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                trackId:
+                  type: string
+                contextType:
+                  $ref: '#/components/schemas/ContextType'
+                contextId:
+                  type: string
+                positionMs:
+                  type: integer
+                  minimum: 0
+                deviceId:
+                  type: string
+                queue:
+                  type: array
+                  maxItems: 200
+                  items:
+                    type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/pause:
+    put:
+      tags: [Player State]
+      summary: Pause playback and snapshot live positionMs
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/seek:
+    put:
+      tags: [Player State]
+      summary: Seek to positionMs in the current track
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [positionMs]
+              properties:
+                positionMs:
+                  type: integer
+                  minimum: 0
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/next:
+    put:
+      tags: [Player State]
+      summary: Advance to next track in queue
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/previous:
+    put:
+      tags: [Player State]
+      summary: Restart track (>3s elapsed) or pop previous track from history
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/shuffle:
+    put:
+      tags: [Player State]
+      summary: Toggle shuffle mode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shuffle]
+              properties:
+                shuffle:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/repeat:
+    put:
+      tags: [Player State]
+      summary: Set repeat mode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [repeat]
+              properties:
+                repeat:
+                  $ref: '#/components/schemas/RepeatMode'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/volume:
+    put:
+      tags: [Player State]
+      summary: Set playback volume (0-100)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [volume]
+              properties:
+                volume:
+                  type: integer
+                  minimum: 0
+                  maximum: 100
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/transfer:
+    put:
+      tags: [Player State]
+      summary: Transfer active playback to another registered device
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId]
+              properties:
+                deviceId:
+                  type: string
+                play:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/queue:
+    post:
+      tags: [Player State]
+      summary: Append a track to user playback queue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trackId]
+              properties:
+                trackId:
+                  type: string
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Player State]
+      summary: Clear user playback queue
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/devices:
+    get:
+      tags: [Player State]
+      summary: List active online devices for the authenticated user
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/player/events:
+    post:
+      tags: [Play Events]
+      summary: Submit playback telemetry event into BullMQ plays queue
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trackId, msPlayed, reason]
+              properties:
+                trackId:
+                  type: string
+                msPlayed:
+                  type: integer
+                  minimum: 0
+                reason:
+                  $ref: '#/components/schemas/PlayEventReason'
+                contextType:
+                  $ref: '#/components/schemas/ContextType'
+                contextId:
+                  type: string
+      responses:
+        '202':
+          $ref: '#/components/responses/AcceptedSuccess'
+
+  # ==================== LIBRARY & PLAYLISTS SERVICE ====================
+  /api/library:
+    get:
+      tags: [Library]
+      summary: Fetch unified recency-sorted sidebar (playlists, saved albums, followed artists, liked count)
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/library/tracks:
+    get:
+      tags: [Library]
+      summary: List liked tracks
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    put:
+      tags: [Library]
+      summary: Like a track (idempotent)
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Library]
+      summary: Unlike a track (idempotent)
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/library/albums:
+    get:
+      tags: [Library]
+      summary: List saved albums
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    put:
+      tags: [Library]
+      summary: Save an album (idempotent)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Library]
+      summary: Remove saved album (idempotent)
+      parameters:
+        - name: albumId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/library/artists:
+    get:
+      tags: [Library]
+      summary: List followed artists
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    put:
+      tags: [Library]
+      summary: Follow an artist (idempotent)
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Library]
+      summary: Unfollow an artist (idempotent)
+      parameters:
+        - name: artistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/playlists:
+    post:
+      tags: [Playlists]
+      summary: Create a playlist
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  maxLength: 100
+                description:
+                  type: string
+                  maxLength: 500
+                visibility:
+                  $ref: '#/components/schemas/Visibility'
+                collaborative:
+                  type: boolean
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    get:
+      tags: [Playlists]
+      summary: Get playlist and tracks ordered by fractional position
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    patch:
+      tags: [Playlists]
+      summary: Update playlist metadata (owner or collaborator)
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                description:
+                  type: string
+                visibility:
+                  $ref: '#/components/schemas/Visibility'
+                collaborative:
+                  type: boolean
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Playlists]
+      summary: Delete playlist (owner only)
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/playlists/tracks:
+    post:
+      tags: [Playlists]
+      summary: Append up to 50 tracks to a playlist
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trackIds]
+              properties:
+                trackIds:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  items:
+                    type: string
+      responses:
+        '201':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Playlists]
+      summary: Remove a single playlist entry
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: entryId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/playlists/tracks/position:
+    patch:
+      tags: [Playlists]
+      summary: Reorder a playlist entry with O(1) fractional indexing
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: entryId
+          in: query
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                beforeId:
+                  type: string
+                afterId:
+                  type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/playlists/collaborators:
+    put:
+      tags: [Playlists]
+      summary: Add collaborator to playlist (owner only)
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Playlists]
+      summary: Remove collaborator from playlist (owner only)
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: userId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/playlists/follow:
+    put:
+      tags: [Playlists]
+      summary: Follow a public playlist
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+    delete:
+      tags: [Playlists]
+      summary: Unfollow a playlist
+      parameters:
+        - name: playlistId
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  # ==================== ACTIVITY, CHARTS & RECOMMENDATIONS SERVICE ====================
+  /api/me/recently-played:
+    get:
+      tags: [History & Charts]
+      summary: Get cursor-paginated recently played history
+      parameters:
+        - $ref: '#/components/parameters/CursorParam'
+        - $ref: '#/components/parameters/LimitParam'
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/me/top/tracks:
+    get:
+      tags: [History & Charts]
+      summary: Get user's top played tracks
+      parameters:
+        - name: range
+          in: query
+          schema:
+            type: string
+            enum: [short, medium, long]
+            default: medium
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/me/top/artists:
+    get:
+      tags: [History & Charts]
+      summary: Get user's top played artists
+      parameters:
+        - name: range
+          in: query
+          schema:
+            type: string
+            enum: [short, medium, long]
+            default: medium
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/charts/trending:
+    get:
+      tags: [History & Charts]
+      summary: Get trending tracks aggregated across recent days (Redis ZUNIONSTORE with Postgres fallback)
+      parameters:
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 30
+            default: 7
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 20
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/recommendations/daily-mix:
+    get:
+      tags: [Recommendations]
+      summary: Get deterministic daily personalized track mix (24h cached)
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 25
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'
+
+  /api/recommendations/radio:
+    get:
+      tags: [Recommendations]
+      summary: Get track radio using nightly co-occurrence cosine similarity with artist/genre fallback
+      parameters:
+        - name: trackId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 25
+      responses:
+        '200':
+          $ref: '#/components/responses/OkSuccess'

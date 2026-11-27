@@ -1,0 +1,135 @@
+x-service-common: &service-common
+  restart: unless-stopped
+  env_file:
+    - ./.env
+  environment:
+    PORT: 3000
+    NODE_ENV: production
+    REDIS_URL: redis://redis:6379
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: aura-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  auth:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: auth
+    container_name: aura-auth
+    ports:
+      - '3001:3000'
+
+  catalog:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: catalog
+    container_name: aura-catalog
+    ports:
+      - '3002:3000'
+
+  library:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: library
+    container_name: aura-library
+    ports:
+      - '3003:3000'
+
+  media:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: media
+        INSTALL_FFMPEG: 'true'
+    container_name: aura-media
+    ports:
+      - '3004:3000'
+
+  player:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: player
+    container_name: aura-player
+    ports:
+      - '3005:3000'
+
+  activity:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: activity
+    container_name: aura-activity
+    ports:
+      - '3006:3000'
+
+  rt-gateway:
+    <<: *service-common
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        APP: rt-gateway
+    container_name: aura-rt-gateway
+    ports:
+      - '3007:3000'
+
+  nginx:
+    image: nginx:alpine
+    container_name: aura-gateway
+    restart: unless-stopped
+    ports:
+      - '8080:80'
+    environment:
+      CORS_ORIGIN_REGEX: ${CORS_ORIGIN_REGEX:-https?://(localhost|127\.0\.0\.1)(:[0-9]+)?}
+    volumes:
+      - ./docker/nginx/templates:/etc/nginx/templates:ro
+      - ./docker/nginx/snippets:/etc/nginx/snippets:ro
+    depends_on:
+      auth:
+        condition: service_healthy
+      catalog:
+        condition: service_healthy
+      library:
+        condition: service_healthy
+      media:
+        condition: service_healthy
+      player:
+        condition: service_healthy
+      activity:
+        condition: service_healthy
+      rt-gateway:
+        condition: service_healthy
+
+volumes:
+  redis_data:
